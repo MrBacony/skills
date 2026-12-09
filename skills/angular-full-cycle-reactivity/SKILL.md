@@ -1,153 +1,163 @@
 ---
 name: angular-full-cycle-reactivity
-description: Implement or debug a single-resource edit flow already using or explicitly adopting Signal Forms, httpResource, SignalStore, and withMutations. Skip ordinary form changes and features using another established state pattern.
+description: Full-cycle reactivity for Angular edit flows - httpResource and httpMutation wired through a SignalStore (withResource, withMutations) into a Signal Form and back. Use when implementing or debugging a single-entity load-edit-save flow that uses, or explicitly adopts, this stack. Plain component forms and features on another state pattern keep their own conventions.
 license: MIT
 metadata:
   source_blog: https://www.angulararchitects.io/en/blog/full-cycle-reativity-in-angular-signal-forms-signal-store-resources-mutation-api/
+  verified_against: "@angular/forms 22.3, @ngrx/signals 22.0, @ngrx-toolkit/core 22.0"
   related_skills: [angular-developer, analogjs-architecture-rules, analogjs-library-best-practices, analogjs-feature-library]
 ---
 
 # Angular Full-Cycle Reactivity
 
-One reactive loop: backend → resource → store → signal form → mutation → store. Four pillars, four APIs, one direction of data flow.
+One reactive loop, one direction: backend → `httpResource` → store → `linkedSignal` working copy → Signal Form → `httpMutation` → store → backend.
 
-## 1. The pattern
+## Workflow
 
-### 1.1 Service — factory for resource + mutation
+1. **Pin the API surface.** Run `pnpm ls @angular/core @angular/forms @ngrx/signals @ngrx-toolkit/core @angular-architects/ngrx-toolkit` (or `npm ls`). Done when you know which branch applies:
+   - Angular ≥ 22 and `@ngrx-toolkit/core` ≥ 22: use the code below as written.
+   - `@angular-architects/ngrx-toolkit` installed: same API, import from that package (it moved to `@ngrx-toolkit/core` in v22).
+   - Angular 21: Signal Forms were experimental and the binding directive was `[control]`/`[field]` depending on the minor. Read the installed `@angular/forms/signals` typings and adapt names before writing code.
+   - Toolkit missing: add `@ngrx-toolkit/core` matching the installed `@ngrx/signals` major, only when adopting this pattern is part of the task.
+2. **Service** (section 1): one resource factory and one mutation factory per entity. Done when both return typed `httpResource` / `httpMutation` instances.
+3. **Store** (section 2): wire the factories with `withResource` and `withMutations`. Done when `onSuccess` patches `<resource>Value`.
+4. **Component and template** (sections 3-4). Done when every store member the template reads is `protected`.
+5. **Verify.** Done when the project build/typecheck passes, existing tests pass, and the full cycle holds: load an entity, edit it, save, and the form shows server-assigned fields (e.g. a new `id`) without a reload.
 
-The service owns the HTTP shape. The store consumes it.
+## 1. Service: factory for resource and mutation
+
+The service owns the HTTP shape; the store consumes it.
 
 ```ts
+import { httpResource } from '@angular/common/http';
+import { concatOp, httpMutation, HttpMutationOptions } from '@ngrx-toolkit/core';
+
 @Injectable({ providedIn: 'root' })
 export class FlightService {
   findResourceById(id: Signal<number>) {
     return httpResource<Flight>(
-      () => !id() ? undefined : { url: '/api/flight', params: { id: id() } },
-      { defaultValue: initFlight },  // ponytail: Null Object so form() has a model before the first response
+      () => (id() ? { url: '/api/flight', params: { id: id() } } : undefined),
+      { defaultValue: initFlight },
     );
   }
 
   createSaveMutation(options: Partial<HttpMutationOptions<Flight, Flight>>) {
     return httpMutation({
       ...options,
-      request: (flight) => ({ url: '/api/flight', method: 'POST', body: flight }),
-      operator: concatOp,  // ponytail: default — sequential; switch for "latest wins", exhaust for "ignore while busy"
+      request: (flight: Flight) => ({ url: '/api/flight', method: 'POST', body: flight }),
+      operator: concatOp, // concatOp: sequential saves; switchOp: latest wins; exhaustOp: ignore while busy
     });
   }
 }
 ```
 
-### 1.2 Store — wires service into reactive features
+## 2. Store: orchestration
 
 ```ts
+import { patchState, signalMethod, signalStore, withMethods, withProps, withState } from '@ngrx/signals';
+import { withMutations, withResource } from '@ngrx-toolkit/core';
+
 export const FlightDetailStore = signalStore(
   { providedIn: 'root' },
   withState({ filter: { id: 0 } }),
-
-  withProps(() => ({
-    _flightService: inject(FlightService),
-    _snackBar: inject(MatSnackBar),
-  })),
-
+  withProps(() => ({ _flightService: inject(FlightService) })),
   withResource((store) => ({
     flight: store._flightService.findResourceById(store.filter.id),
   })),
-
   withMutations((store) => ({
     saveFlight: store._flightService.createSaveMutation({
-      onSuccess(flight: Flight) { patchState(store, { flightValue: flight }); },
-      onError(error: unknown) { console.error(error); },
+      onSuccess: (flight) => patchState(store, { flightValue: flight }),
     }),
   })),
-
   withMethods((store) => ({
-    updateFilter: signalMethod((id: number) => {  // ponytail: signalMethod accepts T | Signal<T> | Observable<T>
-      if (id !== store.filter.id()) patchState(store, { filter: { id } });
-    }),
+    updateFilter: signalMethod((id: number) => patchState(store, { filter: { id } })),
   })),
 );
 ```
 
-`withResource` exposes fixed signals per resource: `<name>Value`, `<name>IsLoading`, `<name>Error`. Same for `withMutations`: `<name>IsPending`, `<name>Error`, `<name>IsSuccess`. Names are not aliasable.
-
-### 1.3 Component — working copy + form + submit
+## 3. Component: working copy, form, submission
 
 ```ts
+import { form, FormField, FormRoot, required } from '@angular/forms/signals';
+
+@Component({ imports: [FormRoot, FormField], templateUrl: './flight-edit.html' })
 export class FlightEditComponent {
-  private store = inject(FlightDetailStore);
-  id = input.required({ transform: numberAttribute });
+  protected readonly store = inject(FlightDetailStore);
+  readonly id = input.required({ transform: numberAttribute });
 
-  // ponytail: linkedSignal = computed with writeback; store stays read-only, form mutates the copy
-  flight = linkedSignal(() => normalize(this.store.flightValue()));
+  // Writable copy that resets whenever the store value changes; the store itself stays read-only.
+  protected readonly flight = linkedSignal(() => this.store.flightValue() ?? initFlight);
 
-  flightForm = form(this.flight, (schema) => {
-    required(schema.from);
-    required(schema.to);
-    required(schema.date);
-  });
+  protected readonly flightForm = form(
+    this.flight,
+    (path) => {
+      required(path.from);
+      required(path.to);
+      required(path.date);
+    },
+    {
+      submission: {
+        action: async (field) => {
+          const result = await this.store.saveFlight(field().value());
+          return result.status === 'error'
+            ? { kind: 'serverError', message: String(result.error) }
+            : undefined;
+        },
+      },
+    },
+  );
 
-  constructor() { this.store.updateFilter(this.id); }
-
-  save(): void {
-    submit(this.flightForm, async (form) => {
-      const result = await this.store.saveFlight(form().value());
-      if (result.status === 'error') return { kind: 'processing_error', error: result.error };
-      return null;
-    });
+  constructor() {
+    this.store.updateFilter(this.id); // pass the signal itself
   }
 }
 ```
 
-### 1.4 Template — bind via `[control]`
+## 4. Template
 
 ```html
-@if (flightForm.id().value() !== 0) {
-  <form (ngSubmit)="save()">
-    <input [control]="flightForm.from" id="flight-from" />
-    <input [control]="flightForm.to" id="flight-to" />
-    <input [control]="flightForm.date" id="flight-date" type="datetime-local" />
-    <button type="submit" [disabled]="store.saveFlightIsPending()">Save</button>
-    @if (store.saveFlightError(); as e) { <pre>{{ e | json }}</pre> }
+@if (store.flightIsLoading()) {
+  <p>Loading…</p>
+} @else {
+  <form [formRoot]="flightForm">
+    <input id="flight-from" [formField]="flightForm.from" />
+    <input id="flight-to" [formField]="flightForm.to" />
+    <input id="flight-date" type="datetime-local" [formField]="flightForm.date" />
+    <button type="submit" [disabled]="flightForm().submitting()">Save</button>
+    @for (error of flightForm().errors(); track error) {
+      <p role="alert">{{ error.message }}</p>
+    }
   </form>
 }
 ```
 
-## 2. Rules
+`[formRoot]` sets `novalidate`, blocks the native submit, and runs `submission.action` once the form is valid; returned errors land on the form (or on the field named by `fieldTree`).
 
-| # | Rule | Why |
-|---|------|-----|
-| 1 | Return `undefined` from the resource URL fn to defer | `null` and `""` re-fire with garbage; `undefined` is the documented skip signal |
-| 2 | Always pass `defaultValue` to `httpResource` | `form()` and template bindings crash on `undefined`; Null Object keeps the UI alive |
-| 3 | Mutation has **four** states, not three | `pending` · `error` · `success` · **`aborted`** (switch/exhaust dropped the call) |
-| 4 | `onSuccess` patches `<name>Value` | Refreshes the `linkedSignal` source so the form reloads server-assigned fields (e.g. `id`) |
-| 5 | `signalMethod` for filter/event setters | Lets callers pass `T`, `Signal<T>`, or `Observable<T>` interchangeably |
-| 6 | Operator lives on `httpMutation`, not `withMutations` | `withMutations` is a wiring feature; concurrency is a request-shape concern |
-| 7 | Service stays the factory, store stays the orchestrator | Inlining `httpResource` into the store couples state mgmt to URL shape and blocks reuse |
+## Gotchas
 
-## 3. What this replaces (anti-patterns)
+Facts no config file tells you. Check each one against the code you write.
 
-- `withState({ isLoading, error, data })` + `rxMethod` + manual `patchState` for every load/save.
-- Component holds a plain `signal<T>()` as working copy and resyncs it via `effect()` after every load.
-- `httpResource` URL returns `null` or `""` to "skip" the call.
-- Two separate forms (one read-only display, one edit modal) because the read path can't be mutated.
+| Rule | Why |
+|---|---|
+| The resource request function returns `undefined` to stay idle | `undefined` is the skip signal; any other value fires a request |
+| `httpResource` gets a `defaultValue`, and the `linkedSignal` falls back with `?? initFlight` | `withResource` defaults to `errorHandling: 'undefined value'`, so `<name>Value` turns `undefined` on HTTP errors and the form needs a model at all times |
+| Store names are generated and fixed | Resource: `<name>Value`, `<name>IsLoading`, `<name>Error`, `<name>Status`, `<name>HasValue`, `_<name>Reload`. Mutation: method `<name>(params)` plus `<name>IsPending`, `<name>Status`, `<name>Error` |
+| Branch on the awaited `MutationResult`: `success` (`value`), `error` (`error`), `aborted` | `aborted` happens only under `switchOp`/`exhaustOp` and never appears in `<name>Status`, which knows only `idle`/`pending`/`error`/`success` |
+| `onSuccess` patches `<resource>Value` | Resets the `linkedSignal`, so the form picks up server-assigned fields |
+| Hand the input signal to `signalMethod` (`updateFilter(this.id)`) | Reading `this.id()` in the constructor throws NG0950; the signal keeps the filter in sync with route changes |
+| The flattening operator lives on `httpMutation` | Concurrency belongs to the request shape; `withMutations` only wires. Default is `concatOp` |
+| Service stays the factory, store stays the orchestrator | `httpResource` inlined in the store couples state to URL shape and blocks reuse |
 
-If you find yourself writing `isLoading`/`error`/`data` triplet flags, you don't need this pattern — `withResource` already gives you those.
+## Replace on sight
 
-## 4. When NOT to use
+- `withState({ isLoading, error, data })` + `rxMethod` + manual `patchState` per load/save → `withResource` + `withMutations`.
+- A `signal<T>()` working copy resynced by `effect()` after each load → `linkedSignal` from `<resource>Value`.
+- A `(ngSubmit)` handler calling `submit()` manually → `submission` option on `form()` plus `[formRoot]`.
+- A read-only display form next to a separate edit form → one form on the `linkedSignal` copy.
 
-- **Read-only views** (list pages, dashboards): `httpResource` + a thin service, skip the SignalStore.
-- **One-off forms with no shared state** (login, contact): a component-local `form()` is enough; no store, no mutation feature.
-- **Optimistic updates without server echo**: the `onSuccess → patchState → linkedSignal` reload path is overhead; use `patchState` directly and reconcile later.
-- **Cross-feature aggregations**: a single store can't subscribe to another store's resource; reach for a higher-level orchestration store, or a query layer.
+## Lighter patterns
 
-## 5. Verification
-
-This pattern relies on three experimental/preview APIs — verify on the installed Angular version before adopting:
-
-```bash
-pnpm ls @angular/core @angular/forms @ngrx/signals @angular-architects/ngrx-toolkit
-```
-
-- `httpResource`: stable in Angular 21.x.
-- Check the installed `form` / `submit` API status and signatures before adopting; document a concrete compatibility limitation when one exists.
-- Use the installed `@angular-architects/ngrx-toolkit` version. Add a compatible dependency only when adopting this pattern is in scope; do not upgrade to latest as a skill startup step.
+- **Read-only views** (lists, dashboards): `httpResource` in a thin service; skip the store.
+- **One-off forms with no shared state** (login, contact): component-local `form()` with a `submission` action calling the service directly.
+- **Optimistic updates**: `patchState` before the call, reconcile in `onError`; the `onSuccess → linkedSignal` reload adds nothing.
+- **Cross-feature aggregation**: an orchestrating store above the feature stores; a feature store sees only its own resources.
