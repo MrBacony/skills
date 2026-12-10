@@ -12,6 +12,8 @@ metadata:
 
 One reactive loop, one direction: backend → `httpResource` → store → `linkedSignal` working copy → Signal Form → `httpMutation` → store → backend.
 
+This is a deliberately chosen, opinionated pattern: `withResource`, `withMutations` and `httpMutation` come from the community library `@ngrx-toolkit/core` (Angular Architects), not from Angular or NgRx. Apply it where the team has chosen this stack.
+
 ## Workflow
 
 1. **Pin the API surface.** Run `pnpm ls @angular/core @angular/forms @ngrx/signals @ngrx-toolkit/core @angular-architects/ngrx-toolkit` (or `npm ls`). Done when you know which branch applies:
@@ -58,7 +60,6 @@ import { patchState, signalMethod, signalStore, withMethods, withProps, withStat
 import { withMutations, withResource } from '@ngrx-toolkit/core';
 
 export const FlightDetailStore = signalStore(
-  { providedIn: 'root' },
   withState({ filter: { id: 0 } }),
   withProps(() => ({ _flightService: inject(FlightService) })),
   withResource((store) => ({
@@ -80,7 +81,11 @@ export const FlightDetailStore = signalStore(
 ```ts
 import { form, FormField, FormRoot, required } from '@angular/forms/signals';
 
-@Component({ imports: [FormRoot, FormField], templateUrl: './flight-edit.html' })
+@Component({
+  imports: [FormRoot, FormField],
+  providers: [FlightDetailStore],
+  templateUrl: './flight-edit.html',
+})
 export class FlightEditComponent {
   protected readonly store = inject(FlightDetailStore);
   readonly id = input.required({ transform: numberAttribute });
@@ -100,7 +105,7 @@ export class FlightEditComponent {
         action: async (field) => {
           const result = await this.store.saveFlight(field().value());
           return result.status === 'error'
-            ? { kind: 'serverError', message: String(result.error) }
+            ? { kind: 'serverError', message: 'Saving failed. Please try again.' }
             : undefined;
         },
       },
@@ -143,12 +148,16 @@ Facts no config file tells you. Check each one against the code you write.
 | `httpResource` gets a `defaultValue`, and the `linkedSignal` falls back with `?? initFlight` | `withResource` defaults to `errorHandling: 'undefined value'`, so `<name>Value` turns `undefined` on HTTP errors and the form needs a model at all times |
 | Store names are generated and fixed | Resource: `<name>Value`, `<name>IsLoading`, `<name>Error`, `<name>Status`, `<name>HasValue`, `_<name>Reload`. Mutation: method `<name>(params)` plus `<name>IsPending`, `<name>Status`, `<name>Error` |
 | Branch on the awaited `MutationResult`: `success` (`value`), `error` (`error`), `aborted` | `aborted` happens only under `switchOp`/`exhaustOp` and never appears in `<name>Status`, which knows only `idle`/`pending`/`error`/`success` |
+| Map known backend validation errors to fields via `fieldTree`; show a fixed message for everything else | `result.error` is the raw `HttpErrorResponse`; `String(error)` renders `[object Object]` |
+| Provide the store on the edit component or its route (`providers: [FlightDetailStore]`) | Each edit view gets its own filter and working state, discarded on leave; a root store shares one filter across every open edit view |
 | `onSuccess` patches `<resource>Value` | Resets the `linkedSignal`, so the form picks up server-assigned fields |
 | Hand the input signal to `signalMethod` (`updateFilter(this.id)`) | Reading `this.id()` in the constructor throws NG0950; the signal keeps the filter in sync with route changes |
 | The flattening operator lives on `httpMutation` | Concurrency belongs to the request shape; `withMutations` only wires. Default is `concatOp` |
 | Service stays the factory, store stays the orchestrator | `httpResource` inlined in the store couples state to URL shape and blocks reuse |
 
-## Replace on sight
+## Prefer in new flows
+
+Existing `rxMethod` flows are standard NgRx; migrate them only when the task asks for it.
 
 - `withState({ isLoading, error, data })` + `rxMethod` + manual `patchState` per load/save → `withResource` + `withMutations`.
 - A `signal<T>()` working copy resynced by `effect()` after each load → `linkedSignal` from `<resource>Value`.
